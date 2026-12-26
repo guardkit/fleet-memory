@@ -794,3 +794,197 @@ async def test_embed_empty_input_makes_no_request():
 
     assert result == []
     assert request_log == []
+
+
+# ---------------------------------------------------------------------------
+# Re-cut on the server's "too long" refusal
+#
+# A single text the server refuses as too long is cut again and re-sent, at most
+# three more times: by the server's two numbers (less a tenth) when it gives them,
+# by half when it does not. A refused request with several texts, a 5xx and a
+# time-out keep today's behaviour.
+# ---------------------------------------------------------------------------
+
+
+def make_too_long_response(n_prompt_tokens: int | None, n_ctx: int | None) -> httpx.Response:
+    """A too-long refusal shaped like the server's, with or without its two numbers."""
+    error: dict = {"code": 400, "message": "request exceeds the available context size",
+                   "type": "exceed_context_size_error"}
+    if n_prompt_tokens is not None:
+        error["n_prompt_tokens"] = n_prompt_tokens
+    if n_ctx is not None:
+        error["n_ctx"] = n_ctx
+    return httpx.Response(
+        status_code=400,
+        json={"error": error},
+        request=httpx.Request("POST", "http://localhost:9000/v1/embeddings"),
+    )
+
+
+def make_refusing_handler(sent: list[list[str]], refusals: list[httpx.Response]):
+    """Refuse with each response in turn, then accept; record every input list sent."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        inputs = json.loads(request.content)["input"]
+        sent.append(list(inputs))
+        if len(sent) <= len(refusals):
+            return refusals[len(sent) - 1]
+        return mock_embed_response([[0.5] * 768 for _ in inputs])
+
+    return handler
+
+
+ORIGINAL = "".join(f"line {i}, item {i * 7}; " for i in range(400))  # dense, made up
+
+
+@pytest.mark.asyncio
+async def test_single_text_refused_once_is_cut_to_the_allowed_bytes(caplog):
+    settings = make_settings(embed_max_batch_tokens=100_000)
+    sent: list[list[str]] = []
+    handler = make_refusing_handler(sent, [make_too_long_response(5150, 4096)])
+
+    with caplog.at_level(logging.WARNING, logger="fleet_memory.embed"):
+        result = await embed([ORIGINAL], settings, transport=httpx.MockTransport(handler))
+
+    assert result == [[0.5] * 768]
+    assert sent == [[ORIGINAL], [ORIGINAL[: 4096 - 32]]]
+    assert ORIGINAL[:200] not in caplog.text  # lengths only, never the text
+    assert "first 4064 chars, 4064 bytes" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_many_byte_text_is_cut_in_bytes_at_a_character_boundary():
+    settings = make_settings(embed_max_batch_tokens=100_000)
+    text = "Grüße aus Zürich, 東京の天気は晴れ; " * 300  # made up; 1-, 2- and 3-byte characters
+    sent: list[list[str]] = []
+    handler = make_refusing_handler(sent, [make_too_long_response(9999, 4096)])
+
+    await embed([text], settings, transport=httpx.MockTransport(handler))
+
+    cut = sent[1][0]
+    encoded = cut.encode("utf-8")
+    assert 4064 - 3 <= len(encoded) <= 4064  # the longest start that fits
+    assert encoded.decode("utf-8") == cut and text.startswith(cut)
+    # A cut counted in characters would break the byte bound.
+    assert len(text[:4064].encode("utf-8")) > 4064
+
+
+@pytest.mark.asyncio
+async def test_bounded_text_refused_all_the_same_is_halved():
+    settings = make_settings(embed_max_batch_tokens=100_000)
+    sent: list[list[str]] = []
+    refusals = [make_too_long_response(5150, 4096), make_too_long_response(4200, 4096)]
+    handler = make_refusing_handler(sent, refusals)
+
+    await embed([ORIGINAL], settings, transport=httpx.MockTransport(handler))
+
+    assert [len(s[0]) for s in sent] == [len(ORIGINAL), 4064, 2032]
+    assert all(ORIGINAL.startswith(s[0]) for s in sent)
+
+
+@pytest.mark.asyncio
+async def test_single_text_refused_without_numbers_is_halved():
+    settings = make_settings(embed_max_batch_tokens=100_000)
+    sent: list[list[str]] = []
+    handler = make_refusing_handler(sent, [make_too_long_response(None, None)])
+
+    await embed([ORIGINAL], settings, transport=httpx.MockTransport(handler))
+
+    assert [len(s[0]) for s in sent] == [len(ORIGINAL), len(ORIGINAL) // 2]
+    assert sent[1][0] == ORIGINAL[: len(ORIGINAL) // 2]
+
+
+@pytest.mark.asyncio
+async def test_refusal_that_never_clears_ends_as_refused_input_after_three_more_tries():
+    from fleet_memory.errors import EmbedRequestError
+    from fleet_memory.mcp.degradation import _map_exception_to_result
+
+    settings = make_settings(embed_max_batch_tokens=100_000)
+    sent: list[list[str]] = []
+    handler = make_refusing_handler(sent, [make_too_long_response(9000, 4096)] * 10)
+
+    with pytest.raises(EmbedRequestError) as exc_info:
+        await embed([ORIGINAL], settings, transport=httpx.MockTransport(handler))
+
+    assert len(sent) == 4  # the first ask and three more
+    lengths = [len(s[0]) for s in sent]
+    assert lengths == sorted(lengths, reverse=True) and len(set(lengths)) == 4
+    assert all(ORIGINAL.startswith(s[0]) for s in sent)
+    error = exc_info.value
+    assert error.error_type == "exceed_context_size_error"
+    assert (error.n_prompt_tokens, error.n_ctx) == (9000, 4096)
+    result = _map_exception_to_result(error)
+    assert result.error_type == "infrastructure"
+    assert result.message == (
+        "The input was refused as too long for the embedding server (9000 tokens; 4096 allowed)"
+    )
+    assert ORIGINAL[:20] not in result.message
+
+
+@pytest.mark.asyncio
+async def test_refused_request_with_two_texts_keeps_todays_error_and_tries():
+    from fleet_memory.errors import EmbedRequestError
+
+    settings = make_settings(embed_max_batch_tokens=100_000)
+    sent: list[list[str]] = []
+    handler = make_refusing_handler(sent, [make_too_long_response(5150, 4096)] * 10)
+
+    with pytest.raises(EmbedRequestError) as exc_info:
+        await embed(["first text", "second text"], settings, transport=httpx.MockTransport(handler))
+
+    assert sent == [["first text", "second text"]]
+    assert exc_info.value.error_type == "exceed_context_size_error"
+
+
+@pytest.mark.asyncio
+async def test_5xx_keeps_todays_tries_and_words():
+    from fleet_memory.errors import EmbedRequestError
+    from fleet_memory.mcp.degradation import _map_exception_to_result
+
+    settings = make_settings()
+    sent: list[list[str]] = []
+    server_error = httpx.Response(500, json={"error": "boom"},
+                                  request=httpx.Request("POST", "http://localhost:9000"))
+    handler = make_refusing_handler(sent, [server_error] * 10)
+
+    with pytest.raises(EmbedServiceError) as exc_info:
+        await embed([ORIGINAL], settings, transport=httpx.MockTransport(handler))
+
+    assert len(sent) == 2
+    assert not isinstance(exc_info.value, EmbedRequestError)
+    message = _map_exception_to_result(exc_info.value).message
+    assert message == "The operation is temporarily unavailable"
+
+
+@pytest.mark.asyncio
+async def test_timeout_keeps_todays_tries_and_words():
+    from fleet_memory.mcp.degradation import _map_exception_to_result
+
+    settings = make_settings(embed_timeout_s=0.1)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("Read timeout")
+
+    with pytest.raises(EmbedTimeoutError) as exc_info:
+        await embed([ORIGINAL], settings, transport=httpx.MockTransport(handler))
+
+    assert calls == 1
+    message = _map_exception_to_result(exc_info.value).message
+    assert message == "The operation is temporarily unavailable"
+
+
+@pytest.mark.asyncio
+async def test_accepted_text_is_sent_once_byte_identical():
+    settings = make_settings(embed_max_batch_tokens=100_000)
+    sent_bytes: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_bytes.append(json.loads(request.content)["input"][0].encode())
+        return mock_embed_response([[0.5] * 768])
+
+    await embed([ORIGINAL], settings, transport=httpx.MockTransport(handler))
+
+    assert sent_bytes == [ORIGINAL.encode()]

@@ -247,3 +247,42 @@ def test_server_context_shape() -> None:
     # Consumer side: the envelope and tools only read these attributes.
     for field in ("store", "writer", "settings"):
         assert field in ServerContext.__dataclass_fields__, f"ServerContext must expose '{field}'"
+
+
+def test_too_long_refusal_says_so_with_the_servers_numbers() -> None:
+    """A too-long refusal keeps its class and says why, without the server's text."""
+    from fleet_memory.errors import EmbedRequestError
+    from fleet_memory.mcp.degradation import tool_safe
+
+    @tool_safe
+    def tool_refused() -> str:
+        raise EmbedRequestError(
+            "request (5150 tokens) exceeds the available context size (4096 tokens)",
+            url="http://embed.internal:9000",
+            status_code=400,
+            error_type="exceed_context_size_error",
+            n_prompt_tokens=5150,
+            n_ctx=4096,
+        )
+
+    result = tool_refused()
+
+    assert result.is_error is True
+    assert result.error_type == "infrastructure"
+    assert result.message == (
+        "The input was refused as too long for the embedding server (5150 tokens; 4096 allowed)"
+    )
+
+
+def test_too_long_refusal_without_numbers_and_other_refusals() -> None:
+    """No numbers: the plain sentence. Another refused-input type keeps today's words."""
+    from fleet_memory.errors import EmbedRequestError
+    from fleet_memory.mcp.degradation import _map_exception_to_result
+
+    too_long = EmbedRequestError("x", status_code=400, error_type="exceed_context_size_error")
+    other = EmbedRequestError("x", status_code=422, error_type="invalid_request")
+
+    assert _map_exception_to_result(too_long).message == (
+        "The input was refused as too long for the embedding server"
+    )
+    assert _map_exception_to_result(other).message == "The operation is temporarily unavailable"

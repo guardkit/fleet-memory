@@ -114,9 +114,12 @@ class Settings(BaseSettings):
         description="Max estimated tokens packed into a single /v1/embeddings request "
         "(TASK-FIX-RELAYBATCH01). The embed client greedily sub-batches inputs so no "
         "request exceeds this budget; an episode's chunks are spread across as many "
-        "requests as needed instead of one unbounded batch. MUST stay <= the embed "
-        "server's effective per-slot n_ctx (Qwen3-Embedding deploy: 8192/slot; nomic: "
-        "2048 hard), ideally with headroom to absorb token-estimation error.",
+        "requests as needed instead of one unbounded batch. Tokens are estimated at four "
+        "characters each, so dense text (numbers, punctuation) can cost more. The "
+        "server's effective per-request limit depends on how it runs: its context size "
+        "divided by its number of parallel slots. Keep this budget below that limit, with "
+        "headroom. When the server still refuses a single text as too long, the client "
+        "cuts that text again by the server's own counts and re-sends it.",
     )
 
     # PostgreSQL pool configuration

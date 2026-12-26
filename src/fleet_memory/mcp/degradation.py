@@ -10,6 +10,7 @@ FastMCP server.
 
 Exception mapping:
   - TimeoutError → "memory store is unavailable" (infrastructure)
+  - EmbedRequestError (input too long) → "refused as too long" (infrastructure)
   - EmbedServiceError/EmbedTimeoutError → "temporarily unavailable" (infrastructure)
   - ValueError/NamespaceValidationError/UnknownPayloadTypeError → validation message (client error)
 
@@ -25,7 +26,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
+from fleet_memory.embed import TOO_LONG_ERROR_TYPE
 from fleet_memory.errors import (
+    EmbedRequestError,
     EmbedServiceError,
     EmbedTimeoutError,
     NamespaceValidationError,
@@ -107,6 +110,18 @@ def _map_exception_to_result(exc: Exception) -> ToolResult:
             is_error=True,
             error_type="infrastructure",
             message="The operation is temporarily unavailable",
+        )
+
+    # The embedding server refused the input as too long: say so, with its numbers
+    # when known. Never carries the input text or the server's own message.
+    if isinstance(exc, EmbedRequestError) and exc.error_type == TOO_LONG_ERROR_TYPE:
+        counts = ""
+        if exc.n_prompt_tokens and exc.n_ctx:
+            counts = f" ({exc.n_prompt_tokens} tokens; {exc.n_ctx} allowed)"
+        return ToolResult(
+            is_error=True,
+            error_type="infrastructure",
+            message=f"The input was refused as too long for the embedding server{counts}",
         )
 
     # Infrastructure degradation: embedding service error

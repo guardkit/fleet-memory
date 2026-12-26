@@ -117,6 +117,8 @@ class EmbedRequestError(EmbedServiceError):
         url: str | None = None,
         status_code: int | None = None,
         error_type: str | None = None,
+        n_prompt_tokens: int | None = None,
+        n_ctx: int | None = None,
     ) -> None:
         """Initialize with error details.
 
@@ -126,11 +128,15 @@ class EmbedRequestError(EmbedServiceError):
             status_code: HTTP status code of the rejected request (a 4xx)
             error_type: Optional server-supplied error type (e.g.
                 ``exceed_context_size_error``), recorded on the DLQ for diagnosis
+            n_prompt_tokens: Tokens the server counted, when its reply says
+            n_ctx: Tokens the server allows per request, when its reply says
         """
         if error_type:
             message = f"{message} [{error_type}]"
         super().__init__(message, url=url, status_code=status_code)
         self.error_type = error_type
+        self.n_prompt_tokens = n_prompt_tokens
+        self.n_ctx = n_ctx
 
 
 class NamespaceValidationError(ValueError):

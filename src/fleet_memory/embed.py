@@ -147,6 +147,35 @@ def _parse_embed_error(response: httpx.Response) -> tuple[str | None, str | None
     return None, None
 
 
+# The server's error type for an input longer than it allows in one request.
+TOO_LONG_ERROR_TYPE = "exceed_context_size_error"
+# How many more times a single refused text is cut again and re-sent.
+_MAX_RECUTS = 3
+
+
+def _parse_token_counts(response: httpx.Response) -> tuple[int | None, int | None]:
+    """Best-effort ``(n_prompt_tokens, n_ctx)`` from a refusal; ``None`` when absent."""
+    try:
+        err = response.json().get("error")
+    except Exception:
+        return None, None
+    if not isinstance(err, dict):
+        return None, None
+    counts = [err.get("n_prompt_tokens"), err.get("n_ctx")]
+    valid = [v if type(v) is int and v > 0 else None for v in counts]
+    return valid[0], valid[1]
+
+
+# A token is never shorter than one byte of the text, so a text of at most
+# (allowed - margin) UTF-8 bytes fits; the margin covers tokens the server adds.
+_BYTE_MARGIN = 32
+
+
+def _byte_bounded(text: str, max_bytes: int) -> str:
+    """The longest start of text whose UTF-8 encoding is at most max_bytes."""
+    return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _normalize_embed_url(base_url: str) -> str:
     """Normalize base URL to .../v1/embeddings endpoint.
 
@@ -196,11 +225,14 @@ async def _embed_request(
     if response.status_code != 200:
         error_type, error_message = _parse_embed_error(response)
         if _is_deterministic_client_error(response.status_code):
+            n_prompt_tokens, n_ctx = _parse_token_counts(response)
             raise EmbedRequestError(
                 error_message or "embedding service rejected the request",
                 url=url,
                 status_code=response.status_code,
                 error_type=error_type,
+                n_prompt_tokens=n_prompt_tokens,
+                n_ctx=n_ctx,
             )
         raise EmbedServiceError(
             error_message or "HTTP error from embedding service",
@@ -303,6 +335,52 @@ async def _embed_request_with_one_5xx_retry(
         return await _embed_request(client, url, texts, settings)
 
 
+async def _embed_batch(
+    client: httpx.AsyncClient,
+    url: str,
+    texts: list[str],
+    settings: Settings,
+) -> list[list[float]]:
+    """Send one sub-batch; re-cut a lone text the server refuses as too long.
+
+    Only a request holding exactly one text that the server refuses with
+    TOO_LONG_ERROR_TYPE is repaired: the start of that text is sent again, at
+    most _MAX_RECUTS more times. The first re-cut keeps at most the allowed
+    number of tokens, less _BYTE_MARGIN, in UTF-8 bytes when the server says how
+    many it allows; otherwise, or when that is refused too, the text is halved.
+    Every other outcome is today's behaviour.
+    """
+    sent, bounded = texts, False
+    for recut in range(_MAX_RECUTS + 1):
+        try:
+            return await _embed_request_with_one_5xx_retry(client, url, sent, settings)
+        except EmbedRequestError as error:
+            if len(texts) != 1 or error.error_type != TOO_LONG_ERROR_TYPE or recut == _MAX_RECUTS:
+                raise
+            current = sent[0]
+            max_bytes = (error.n_ctx or 0) - _BYTE_MARGIN
+            if not bounded and 0 < max_bytes < len(current.encode("utf-8")):
+                cut, bounded = _byte_bounded(current, max_bytes), True
+            else:
+                cut = current[: len(current) // 2]
+            if not cut:
+                raise
+            logger.warning(
+                "Embedding server refused a %d-char input as too long "
+                "(%s tokens > %s allowed); re-sending its first %d chars, %d bytes "
+                "(re-cut %d of %d)",
+                len(current),
+                error.n_prompt_tokens,
+                error.n_ctx,
+                len(cut),
+                len(cut.encode("utf-8")),
+                recut + 1,
+                _MAX_RECUTS,
+            )
+            sent = [cut]
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 async def embed(
     texts: list[str],
     settings: Settings,
@@ -354,14 +432,7 @@ async def embed(
         # One client across all sub-batches so connections are reused.
         async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
             for batch in batches:
-                embeddings.extend(
-                    await _embed_request_with_one_5xx_retry(
-                        client,
-                        url,
-                        batch,
-                        settings,
-                    )
-                )
+                embeddings.extend(await _embed_batch(client, url, batch, settings))
 
         return embeddings
 
