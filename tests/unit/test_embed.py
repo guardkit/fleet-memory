@@ -800,9 +800,10 @@ async def test_embed_empty_input_makes_no_request():
 # Re-cut on the server's "too long" refusal
 #
 # A single text the server refuses as too long is cut again and re-sent, at most
-# three more times: by the server's two numbers (less a tenth) when it gives them,
-# by half when it does not. A refused request with several texts, a 5xx and a
-# time-out keep today's behaviour.
+# three more times: to the allowed number of tokens, less 32, in UTF-8 bytes when
+# the server says how many it allows, by half when it does not or when that is
+# refused too. A refused request with several texts, a 5xx and a time-out keep
+# today's behaviour.
 # ---------------------------------------------------------------------------
 
 
