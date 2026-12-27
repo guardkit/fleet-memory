@@ -123,6 +123,10 @@ def create_mcp_server(context: ServerContext, *, opens_store: bool = True) -> Fa
                 "settings": context.settings,
             }
         finally:
+            # Writes a caller stopped waiting for get a short time to finish
+            from fleet_memory.mcp.carry_on import wait_for_running_writes
+
+            await wait_for_running_writes()
             # Reset so a stopped server never leaves tools holding a
             # closed pool; async_store_context closes the pool itself.
             context.store = None

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from fleet_memory.mcp.carry_on import carry_on
 from fleet_memory.mcp.degradation import ToolResult, tool_safe
 from fleet_memory.writer.supersession import apply_supersessions
 
@@ -85,7 +86,8 @@ async def memory_supersede(
         raise ValueError("A memory cannot supersede itself")
 
     # Apply supersession via the existing function
-    await apply_supersessions(store, successor_key, predecessor_keys)
+    # A caller's cancel does not stop it (fleet_memory.mcp.carry_on)
+    await carry_on(apply_supersessions(store, successor_key, predecessor_keys), "supersede")
 
     # Return success message
     count = len(predecessor_keys)

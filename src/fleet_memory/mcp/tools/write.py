@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from fleet_memory.errors import PoisonEpisodeError, TransientIngestError
+from fleet_memory.mcp.carry_on import carry_on
 from fleet_memory.mcp.degradation import ToolResult, _sanitize_message, tool_safe
 from fleet_memory.mcp.doors import RESERVED_PROJECTS, check_door_project
 from fleet_memory.payloads.registry import get_model_for_type
@@ -108,7 +109,8 @@ async def memory_write_payload(
 
     # Step 4: Write through the deterministic writer (single write path)
     # Idempotency, content-hash upsert, and supersession are handled by the writer
-    await writer.write(payload)
+    # A caller's cancel does not stop it (fleet_memory.mcp.carry_on)
+    await carry_on(writer.write(payload), payload.payload_type)
 
     # Step 5: Return derived natural key as acknowledgment (ASSUM-006)
     # This is the server-derived identity, never a client-supplied value
@@ -179,7 +181,7 @@ async def memory_publish_envelope(
             )
 
     try:
-        await service.ingest(episode)
+        await carry_on(service.ingest(episode), "envelope")
     except PoisonEpisodeError as exc:
         message = exc.reason if not exc.detail else f"{exc.reason} ({exc.detail})"
         return ToolResult(is_error=True, error_type="client", message=_sanitize_message(message))
